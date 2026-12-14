@@ -9,6 +9,16 @@ import {
 } from './payment-store.js';
 import { buildDynamicQris, qrisDataUrl } from './qris.js';
 import { issuePaymentToken, verifyPaymentToken } from './payment-token.js';
+import {
+  getTransactionAmount,
+  getTransactionTimestamp,
+  getTransactionId,
+  getStatusValues,
+  isSuccessfulPayment,
+  nestedTransaction,
+  parseTimeValue,
+  describeRow
+} from './payment-matching.js';
 
 const PAYMENT_TTL_MS = 15 * 60_000;
 const WATCHER_INTERVAL = Math.max(5000, Number(process.env.WATCHER_INTERVAL_MS || 5000));
@@ -233,7 +243,7 @@ async function tryMatchByHistory(payment) {
       .filter(({ entry }) => !entry?.type || entry.type === 'payin')
       .map(({ entry, raw }) => {
         const amount = getTransactionAmount(raw, entry);
-        const txTime = getTransactionTimestamp(raw) || parseHistoryTime(entry?.time);
+        const txTime = getTransactionTimestamp(raw) ?? parseTimeValue(entry?.time);
         const statuses = getStatusValues(raw);
         const successful = isSuccessfulPayment(raw);
         const inWindow = !txTime || (txTime >= paymentCreated - 120_000 && txTime <= paymentExpires + 120_000);
@@ -244,6 +254,9 @@ async function tryMatchByHistory(payment) {
     const successfulRows = amountRows.filter((item) => item.successful);
     lastStatusDiagnostics.candidatesByAmount = amountRows.length;
     lastStatusDiagnostics.successfulCandidates = successfulRows.length;
+    // Shape of the first GoBiz rows (no secrets): lets us see exactly which
+    // field (amount unit, time format, status label) rejects a real payment.
+    lastStatusDiagnostics.sampleRows = rows.slice(0, 5).map((x) => describeRow(x.raw, x.entry));
 
     // IMPORTANT: never use an older successful transaction merely because the
     // nominal is identical. A status check is only allowed to match a GoBiz
@@ -314,110 +327,6 @@ async function tryMatchByHistory(payment) {
 
 export function getLastStatusDiagnostics() {
   return lastStatusDiagnostics;
-}
-
-function parseHistoryTime(value) {
-  if (!value) return null;
-  const parsed = Date.parse(String(value));
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function nestedTransaction(raw) {
-  const nested = raw?.metadata?.transaction;
-  return nested && typeof nested === 'object' ? nested : {};
-}
-
-function getTransactionAmount(raw, entry = null) {
-  const tx = nestedTransaction(raw);
-  const grossAmount = raw?.gross_amount ?? tx?.gross_amount;
-  if (grossAmount != null) {
-    const n = Number(grossAmount);
-    if (Number.isFinite(n) && n > 0) return n / 100;
-  }
-
-  const directAmount = raw?.amount ?? tx?.amount;
-  if (directAmount != null) {
-    const n = Number(directAmount);
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-
-  const text = String(entry?.amount?.displayed_text || '').replace(/[^0-9]/g, '');
-  const fallback = Number(text || 0);
-  return Number.isFinite(fallback) && fallback > 0 ? fallback : NaN;
-}
-
-function getTransactionTimestamp(raw) {
-  const tx = nestedTransaction(raw);
-  const candidate = raw?.transaction_time
-    ?? tx?.transaction_time
-    ?? raw?.created_at
-    ?? tx?.created_at
-    ?? raw?.updated_at
-    ?? tx?.updated_at;
-  if (candidate == null) return null;
-
-  if (typeof candidate === 'number' || /^\d+(?:\.\d+)?$/.test(String(candidate).trim())) {
-    const numeric = Number(candidate);
-    if (!Number.isFinite(numeric)) return null;
-    return numeric < 10_000_000_000 ? numeric * 1000 : numeric;
-  }
-
-  const parsed = Date.parse(String(candidate));
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function getTransactionId(raw) {
-  const tx = nestedTransaction(raw);
-  const candidate = raw?.transaction_id
-    ?? raw?.transactionId
-    ?? raw?.id
-    ?? raw?.order_id
-    ?? tx?.transaction_id
-    ?? tx?.transactionId
-    ?? tx?.id
-    ?? tx?.order_id;
-  return candidate == null ? null : String(candidate);
-}
-
-function getStatusValues(raw) {
-  const tx = nestedTransaction(raw);
-  return [
-    raw?.status,
-    raw?.transaction_status,
-    raw?.payment_status,
-    raw?.paymentStatus,
-    raw?.state,
-    tx?.status,
-    tx?.transaction_status,
-    tx?.payment_status,
-    tx?.paymentStatus,
-    tx?.state
-  ]
-    .filter((value) => value != null && String(value).trim() !== '')
-    .map((value) => String(value).trim().toLowerCase());
-}
-
-function isSuccessfulPayment(raw) {
-  const statuses = getStatusValues(raw);
-  if (!statuses.length) return true;
-
-  // GoBiz/payment payloads can use several success labels depending on the
-  // endpoint/version. Explicit failure/pending states always win.
-  const failed = new Set([
-    'failed', 'fail', 'error', 'rejected', 'reject', 'declined',
-    'cancelled', 'canceled', 'void', 'voided', 'expired', 'pending',
-    'created', 'initiated', 'refunded', 'refund', 'reversed'
-  ]);
-  const success = new Set([
-    'settlement', 'settled', 'capture', 'captured', 'success',
-    'successful', 'paid', 'completed', 'complete', 'done', 'succeeded'
-  ]);
-
-  if (statuses.some((status) => failed.has(status))) return false;
-  if (statuses.some((status) => success.has(status))) return true;
-
-  // Unknown status values should not block an otherwise valid pay-in history.
-  return true;
 }
 
 function safeTransaction(raw) {
